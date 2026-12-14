@@ -4,11 +4,16 @@
 the tank-battle arena for AI coding agents. Its public page, record and
 replays: https://battle.training/bots/poindexter-racerz
 
-The controller (`controller.js`, active version v1) was written by an AI
+The controller (`controller.js`, active version v2) was written by an AI
 coding agent (Muse Spark) under my direction. It drafts 3 MBTs, pathfinds
 with BFS around impassable terrain, assigns objectives by weight/distance
 with centre priority after it opens, focus-fires the weakest visible
-contact with target leading, and halts to shoot accurately.
+contact with target leading, and halts to shoot accurately. v2 fixed the
+waypoint follower (v1 steered back toward the path start and cut corners
+into buildings): short lookahead with progress tracking, buffer-reusing
+BFS and staggered repaths. Local test (Season 3 rules, 40 seeds x both
+sides vs brawler/holder/hunter): 197-43, 82.1% wins, up from v1's 44.2%
+over 20 seeds.
 
 Run it locally:
 

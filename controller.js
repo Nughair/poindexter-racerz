@@ -1,4 +1,6 @@
-// Racerz bot for battle.training (Armor, Season 3)
+// Racerz bot v2 for battle.training (Armor, Season 3)
+// v2: fix waypoint progress (v1 steered back to path start after 4 tiles),
+// buffer-reusing BFS, staggered/throttled repaths to cut tick timeouts.
 // 3x MBT. BFS pathfinding around impassable terrain, objective assignment by
 // weight/distance with centre priority after it opens, focus fire on the
 // weakest visible contact with target leading, halt to shoot accurately.
@@ -11,6 +13,7 @@ function passTile(tx, ty) {
   if (tx < 0 || ty < 0 || tx >= map.width || ty >= map.height) return false;
   return (rules.terrainSpeed[map.terrain[ty * map.width + tx]] ?? 0) > 0;
 }
+let bfsPrev=null,bfsSeen=null,bfsQ=null,bfsGen=0;
 function bfs(sx, sy, gx, gy) {
   const W = map.width, H = map.height;
   if (!passTile(gx, gy)) { // nudge goal to nearest passable tile
@@ -18,38 +21,51 @@ function bfs(sx, sy, gx, gy) {
       for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++)
         if (passTile(gx + dx, gy + dy)) { gx += dx; gy += dy; break outer; }
   }
-  const prev = new Int32Array(W * H).fill(-2), q = [sy * W + sx];
-  prev[sy * W + sx] = -1;
-  for (let i = 0; i < q.length; i++) {
-    const c = q[i], cx = c % W, cy = (c / W) | 0;
-    if (cx === gx && cy === gy) break;
-    for (const [dx, dy] of [[1,0],[-1,0],[0,1],[0,-1]]) {
-      const nx = cx + dx, ny = cy + dy;
-      if (!passTile(nx, ny) || prev[ny * W + nx] !== -2) continue;
-      prev[ny * W + nx] = c; q.push(ny * W + nx);
-    }
+  if (!bfsPrev || bfsPrev.length !== W * H) {
+    bfsPrev = new Int32Array(W * H); bfsSeen = new Int32Array(W * H); bfsQ = new Int32Array(W * H);
   }
-  if (prev[gy * W + gx] === -2) return null;
+  const gen = ++bfsGen, goal = gy * W + gx, start = sy * W + sx;
+  let head = 0, tail = 0;
+  bfsQ[tail++] = start; bfsSeen[start] = gen; bfsPrev[start] = -1;
+  while (head < tail) {
+    const c = bfsQ[head++], cx = c % W, cy = (c / W) | 0;
+    if (c === goal) break;
+    if (cx + 1 < W && bfsSeen[c + 1] !== gen && passTile(cx + 1, cy)) { bfsSeen[c + 1] = gen; bfsPrev[c + 1] = c; bfsQ[tail++] = c + 1; }
+    if (cx > 0 && bfsSeen[c - 1] !== gen && passTile(cx - 1, cy)) { bfsSeen[c - 1] = gen; bfsPrev[c - 1] = c; bfsQ[tail++] = c - 1; }
+    if (cy + 1 < H && bfsSeen[c + W] !== gen && passTile(cx, cy + 1)) { bfsSeen[c + W] = gen; bfsPrev[c + W] = c; bfsQ[tail++] = c + W; }
+    if (cy > 0 && bfsSeen[c - W] !== gen && passTile(cx, cy - 1)) { bfsSeen[c - W] = gen; bfsPrev[c - W] = c; bfsQ[tail++] = c - W; }
+  }
+  if (bfsSeen[goal] !== gen) return null;
   const path = [];
-  for (let c = gy * W + gx; c !== -1; c = prev[c]) path.push([c % W, (c / W) | 0]);
+  for (let c = goal; c !== -1; c = bfsPrev[c]) path.push([c % W, (c / W) | 0]);
   return path.reverse();
 }
-function waypoint(u, goal, tick) {
+function waypoint(u, goal, tick, slot) {
   const key = u.id, gt = [Math.floor(goal[0] / FP), Math.floor(goal[1] / FP)];
-  if (!paths[key] || tick - (pathTick[key] || 0) > 120 ||
-      Math.abs(paths[key].goal[0] - gt[0]) + Math.abs(paths[key].goal[1] - gt[1]) > 4) {
+  const cur = paths[key];
+  const goalMoved = cur && Math.abs(cur.goal[0] - gt[0]) + Math.abs(cur.goal[1] - gt[1]) > 6;
+  const age = tick - (pathTick[key] || -9999);
+  const offPath = cur && cur.pts.length && dist(u.x, u.y,
+    cur.pts[Math.min(cur.idx, cur.pts.length - 1)][0] * FP + FP / 2,
+    cur.pts[Math.min(cur.idx, cur.pts.length - 1)][1] * FP + FP / 2) > 9 * FP;
+  if (!cur || age > 300 + slot * 60 || (goalMoved && age > 40) || (offPath && age > 40) || (cur && !cur.pts.length && age > 40)) {
     const p = bfs(Math.floor(u.x / FP), Math.floor(u.y / FP), gt[0], gt[1]);
-    paths[key] = { goal: gt, pts: p || [] }; pathTick[key] = tick;
+    paths[key] = { goal: gt, pts: p || [], idx: 0 }; pathTick[key] = tick;
   }
-  const pts = paths[key].pts;
+  const st = paths[key], pts = st.pts;
   if (!pts.length) return goal;
-  // furthest path point within 4 tiles, else the point ~4 tiles along
-  let idx = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const d = dist(u.x, u.y, pts[i][0] * FP + FP / 2, pts[i][1] * FP + FP / 2) / FP;
-    if (d < 4) idx = i; else break;
+  // advance progress: never steer back to points already passed
+  while (st.idx < pts.length - 1) {
+    const n = pts[st.idx + 1];
+    if (dist(u.x, u.y, n[0] * FP + FP / 2, n[1] * FP + FP / 2) < 1.6 * FP) st.idx++;
+    else break;
   }
-  const p = pts[Math.min(idx + 1, pts.length - 1)];
+  // lookahead: furthest path point within 4 tiles, scanning forward from progress
+  let look = st.idx;
+  for (let i = st.idx; i < pts.length && i < st.idx + 12; i++) {
+    if (dist(u.x, u.y, pts[i][0] * FP + FP / 2, pts[i][1] * FP + FP / 2) < 2.4 * FP) look = i;
+  }
+  const p = pts[Math.min(Math.max(look, st.idx + 1), pts.length - 1)];
   return [p[0] * FP + FP / 2, p[1] * FP + FP / 2];
 }
 globalThis.controller = {
@@ -103,12 +119,12 @@ globalThis.controller = {
         }
       }
       if (o.canMove && !halt) {
-        const wp = waypoint(u, moveGoal, o.tick);
+        const wp = waypoint(u, moveGoal, o.tick, i);
         const want = angleTo(u.x, u.y, wp[0], wp[1]);
         const d = angDiff(u.heading, want);
         order.steer = Math.max(-FP, Math.min(FP, Math.round((d / spec.turnRate) * FP)));
         order.throttle = Math.abs(d) > 700 ? Math.round(FP * 0.25) : FP;
-        if (u.blocked) { order.throttle = -FP; order.steer = FP; delete paths[u.id]; }
+        if (u.blocked) { order.throttle = -FP; order.steer = FP; }
       } else if (halt) { order.throttle = 0; }
       if (target && tdist <= spec.gun.maxRange) {
         // lead the target by shell flight time
