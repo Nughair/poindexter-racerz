@@ -1,11 +1,12 @@
-// Racerz bot v2 for battle.training (Armor, Season 3)
-// v2: fix waypoint progress (v1 steered back to path start after 4 tiles),
+// Racerz bot v3 for battle.training (Armor, Season 3)
+// v3: hull-face target while halted (front armor 20 vs side 10/rear 4) +
+// 240-tick contact memory. v2: fix waypoint progress,
 // buffer-reusing BFS, staggered/throttled repaths to cut tick timeouts.
 // 3x MBT. BFS pathfinding around impassable terrain, objective assignment by
 // weight/distance with centre priority after it opens, focus fire on the
 // weakest visible contact with target leading, halt to shoot accurately.
 const FP = 65536, FULL = 4096;
-let rules, map, side, paths = {}, pathTick = {};
+let rules, map, side, paths = {}, pathTick = {}, lastSeen = null;
 function dist(ax, ay, bx, by) { return Math.hypot(bx - ax, by - ay); }
 function angleTo(ax, ay, bx, by) { return Math.round((Math.atan2(by - ay, bx - ax) / (2 * Math.PI)) * FULL) & (FULL - 1); }
 function angDiff(a, b) { let d = (b - a) & (FULL - 1); return d > FULL / 2 ? d - FULL : d; }
@@ -75,7 +76,7 @@ globalThis.controller = {
     const cost = pick.reduce((c, k) => c + (d.costs[k] ?? 99), 0);
     return cost <= d.budget && pick.every(k => d.roster.includes(k)) ? pick : undefined;
   },
-  hello(h) { rules = h.rules; map = h.map; side = h.side; paths = {}; pathTick = {}; },
+  hello(h) { rules = h.rules; map = h.map; side = h.side; paths = {}; pathTick = {}; lastSeen = null; },
   tick(o) {
     const units = [], alive = o.units.filter(u => u.alive);
     // focus target: weakest contact anyone can see (drones deprioritised: MBT cannot hit air)
@@ -84,6 +85,7 @@ globalThis.controller = {
       if (c.kind === "drone") continue;
       if (!focus || c.hpFrac < focus.hpFrac) focus = c;
     }
+    if (focus) lastSeen = { x: focus.x, y: focus.y, tick: o.tick };
     alive.forEach((u, i) => {
       const spec = rules.units[u.kind], order = { id: u.id };
       let target = null, best = Infinity;
@@ -107,6 +109,7 @@ globalThis.controller = {
       if (!goal) goal = [map.width * FP / 2, map.height * FP / 2];
       // combat positioning: close to 16-22 tiles, then halt (move dispersion hurts aim)
       let moveGoal = goal, halt = false;
+      if (!target && lastSeen && o.tick - lastSeen.tick < 240 && o.tick > 500) moveGoal = [lastSeen.x, lastSeen.y];
       if (target && tdist < spec.gun.maxRange) {
         if (tdist > 22 * FP) moveGoal = [target.x, target.y];
         else if (tdist < 10 * FP) moveGoal = [u.x * 2 - target.x, u.y * 2 - target.y];
@@ -125,7 +128,9 @@ globalThis.controller = {
         order.steer = Math.max(-FP, Math.min(FP, Math.round((d / spec.turnRate) * FP)));
         order.throttle = Math.abs(d) > 700 ? Math.round(FP * 0.25) : FP;
         if (u.blocked) { order.throttle = -FP; order.steer = FP; }
-      } else if (halt) { order.throttle = 0; }
+      } else if (halt) { order.throttle = 0;
+        if (target) { const d = angDiff(u.heading, angleTo(u.x, u.y, target.x, target.y));
+          order.steer = Math.max(-FP, Math.min(FP, Math.round((d / spec.turnRate) * FP))); } }
       if (target && tdist <= spec.gun.maxRange) {
         // lead the target by shell flight time
         const flight = tdist / spec.gun.shellSpeed;
